@@ -1,76 +1,104 @@
 name: Deploy Caddy NoGasCost
 
+# caddy-nogascost on the second box (84.32.22.93): api/base/avalanche.nogascost.com and
+# escrow-me.com. The image is pinned Caddy with this repo's Caddyfile baked in (see Dockerfile),
+# named by commit. A `v*` tag deploys it through the standard deploy (conduit-ucpi/deploy) using
+# the `production` environment: vars VM_IP, SERVICE_NAME (caddy-nogascost), DEPLOY_HOST_KEY;
+# secret DEPLOY_SSH_KEY. A pull request only validates the Caddyfile.
 on:
   push:
     tags:
       - 'v*'
-      - 'test*'
-      - 'cherry*'
   pull_request:
     branches: [ main ]
     paths:
       - 'Caddyfile'
-  workflow_dispatch:
+      - 'Dockerfile'
 
 jobs:
-  deploy:
+  # No environment: the build never has a deploy secret in reach.
+  build:
     runs-on: ubuntu-latest
-    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || startsWith(github.ref, 'refs/tags/cherry') && 'cherry' || 'test' }}
     permissions:
       contents: read
-
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      git_tag: ${{ steps.meta.outputs.git_tag }}
+      git_sha: ${{ steps.meta.outputs.git_sha }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-    - name: Set environment specific variables
-      id: env_vars
-      run: |
-        echo "GIT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo '')" >> $GITHUB_ENV
-        echo "GIT_SHA=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+      - name: Validate the Caddyfile with the pinned Caddy
+        run: |
+          set -euo pipefail
+          CADDY_IMAGE=$(sed -n 's/^FROM //p' Dockerfile)
+          docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
-    - name: Deploy to GCP
-      if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-      run: |
-        mkdir -p ~/.ssh
-        echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
-        chmod 600 ~/.ssh/deploy_key
-        ssh-keyscan -H ${{ vars.VM_IP }} >> ~/.ssh/known_hosts
+      - name: Name the image
+        id: meta
+        run: |
+          REPO_LOWER=$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/$REPO_LOWER:$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "git_tag=$(git describe --tags --abbrev=0 2>/dev/null || echo '')" >> "$GITHUB_OUTPUT"
+          echo "git_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
-        # Create remote directory and transfer files
-        ssh -i ~/.ssh/deploy_key gituser@${{ vars.VM_IP }} '
-          mkdir -p ~/caddy-nogascost
-        '
+      - name: Login to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-        # Transfer Caddyfile
-        scp -i ~/.ssh/deploy_key ./Caddyfile gituser@${{ vars.VM_IP }}:~/caddy-nogascost/
+      - name: Set up Docker Buildx
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/setup-buildx-action@v3
 
-        # Deploy container
-        ssh -i ~/.ssh/deploy_key gituser@${{ vars.VM_IP }} "
-          docker stop caddy-nogascost 2>/dev/null || echo 'No existing container to stop'
-          docker rm caddy-nogascost 2>/dev/null || echo 'No existing container to remove'
+      # One image per commit: tagging an already-built commit again deploys what exists.
+      - name: Is this commit's image already built?
+        if: startsWith(github.ref, 'refs/tags/')
+        id: image
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "$IMAGE exists; it will be deployed, not rebuilt."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
-          # Create webnet if it doesn't exist
-          docker network create webnet 2>/dev/null || echo 'Network webnet already exists'
+      - name: Build and push the image
+        if: startsWith(github.ref, 'refs/tags/') && steps.image.outputs.exists != 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.image }}
 
-          # Pull latest Caddy image
-          docker pull caddy:2.7-alpine
-
-          # Start new container with versioning metadata
-          docker run -d \
-            --name caddy-nogascost \
-            --network webnet \
-            --restart unless-stopped \
-            --memory=50m \
-            -p 80:80 \
-            -p 443:443 \
-            -v caddy_nogascost_data:/data \
-            -v caddy_nogascost_config:/config \
-            -v ~/caddy-nogascost/Caddyfile:/etc/caddy/Caddyfile \
-            -e CADDY_DEBUG=true \
-            -e GIT_TAG=${{ env.GIT_TAG }} \
-            -e GIT_SHA=${{ env.GIT_SHA }} \
-            caddy:2.7-alpine caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
-        "
+  # The standard deploy. The box runs only its stabledrop-deploy script for this key; ports
+  # 80/443 and the certificate volumes are granted by the box's own conf, not by CI. Healthy
+  # means Caddy answers on port 80 with this config loaded; otherwise the box puts the previous
+  # caddy-nogascost back.
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@ec7d5cf4f2dac2fdac6d04eeef1de42b06383506
+    permissions:
+      contents: read
+      packages: read
+    # Required: without it a called workflow sees none of the environment's secrets.
+    secrets: inherit
+    with:
+      environment: production
+      image: ${{ needs.build.outputs.image }}
+      env-vars: |
+        CADDY_DEBUG=true
+        GIT_TAG=${{ needs.build.outputs.git_tag }}
+        GIT_SHA=${{ needs.build.outputs.git_sha }}
