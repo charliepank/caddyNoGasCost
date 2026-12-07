@@ -6,6 +6,19 @@
 	log {
 		level DEBUG
 		output stdout
+		# ⚠️ API KEYS NEVER REACH THE LOGS. Every caller here sends its key in X-Api-Key (or, which the
+		#    gas payer also accepts, ?api_key=), and at DEBUG each proxied request's headers are
+		#    logged. Caddy hides Authorization and Cookie by itself but not X-Api-Key: until
+		#    2026-12-07 chainservice's production key was written to Loki on every top-up.
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace api_key REDACTED
+				}
+				request>headers>X-Api-Key delete
+			}
+		}
 	}
 }
 
